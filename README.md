@@ -1,6 +1,6 @@
 # Answer — Pluggable AI Agent Workflow Distiller
 
-[![CI](https://github.com/mtj5576-tech/Answer/actions/workflows/test.yml/badge.svg)](https://github.com/mtj5576-tech/Answer/actions/workflows/test.yml)
+[![CI](https://github.com/mtj5576-tech/Answer---/actions/workflows/test.yml/badge.svg)](https://github.com/mtj5576-tech/Answer---/actions/workflows/test.yml)
 [![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-blue.svg)](https://www.python.org/)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](./LICENSE)
 
@@ -89,10 +89,10 @@ python scripts/answer_tool.py list
 
 | 客户端 | 推荐安装目录 | 一键安装命令 |
 | --- | --- | --- |
-| **Antigravity** | `.agents/skills/answer` | `git clone https://github.com/mtj5576-tech/Answer.git .agents/skills/answer` |
-| **Claude Code** | `.claude/skills/answer` | `git clone https://github.com/mtj5576-tech/Answer.git .claude/skills/answer` |
-| **Cursor** | `.cursor/skills/answer` | `git clone https://github.com/mtj5576-tech/Answer.git .cursor/skills/answer` |
-| **Codex CLI** | `.codex/skills/answer` | `git clone https://github.com/mtj5576-tech/Answer.git .codex/skills/answer` |
+| **Antigravity** | `.agents/skills/answer` | `git clone https://github.com/mtj5576-tech/Answer---.git .agents/skills/answer` |
+| **Claude Code** | `.claude/skills/answer` | `git clone https://github.com/mtj5576-tech/Answer---.git .claude/skills/answer` |
+| **Cursor** | `.cursor/skills/answer` | `git clone https://github.com/mtj5576-tech/Answer---.git .cursor/skills/answer` |
+| **Codex CLI** | `.codex/skills/answer` | `git clone https://github.com/mtj5576-tech/Answer---.git .codex/skills/answer` |
 
 > 提示：如需全局生效（跨项目复用），可将上述项目内目录替换为用户主目录下的对应全局路径（如 `~/.claude/skills/answer` 或 `~/.codex/skills/answer`）。
 
@@ -210,10 +210,10 @@ Clone this repository into the skills directory used by your AI coding client:
 
 | Client | Target Skills Directory | One-Line Install Command |
 | --- | --- | --- |
-| **Antigravity** | `.agents/skills/answer` | `git clone https://github.com/mtj5576-tech/Answer.git .agents/skills/answer` |
-| **Claude Code** | `.claude/skills/answer` | `git clone https://github.com/mtj5576-tech/Answer.git .claude/skills/answer` |
-| **Cursor** | `.cursor/skills/answer` | `git clone https://github.com/mtj5576-tech/Answer.git .cursor/skills/answer` |
-| **Codex CLI** | `.codex/skills/answer` | `git clone https://github.com/mtj5576-tech/Answer.git .codex/skills/answer` |
+| **Antigravity** | `.agents/skills/answer` | `git clone https://github.com/mtj5576-tech/Answer---.git .agents/skills/answer` |
+| **Claude Code** | `.claude/skills/answer` | `git clone https://github.com/mtj5576-tech/Answer---.git .claude/skills/answer` |
+| **Cursor** | `.cursor/skills/answer` | `git clone https://github.com/mtj5576-tech/Answer---.git .cursor/skills/answer` |
+| **Codex CLI** | `.codex/skills/answer` | `git clone https://github.com/mtj5576-tech/Answer---.git .codex/skills/answer` |
 
 > Tip: For global installation across all projects, replace the workspace directory above with your home-directory skills path (e.g., `~/.claude/skills/answer` or `~/.codex/skills/answer`).
 
