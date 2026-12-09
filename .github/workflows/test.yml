@@ -1,0 +1,32 @@
+name: Answer Tool CI
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+
+jobs:
+  test:
+    name: Test (${{ matrix.os }} / Python ${{ matrix.python-version }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+        python-version: ['3.10', '3.11', '3.12']
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python ${{ matrix.python-version }}
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: Run unit and CLI integration tests
+        run: python -m unittest discover -s scripts -v
+
+      - name: Validate all example JSON files (strict)
+        run: python -c "import glob, subprocess, sys; files = sorted(glob.glob('examples/*.json')); assert files, 'No example JSON files found'; [subprocess.run([sys.executable, 'scripts/answer_tool.py', 'validate', f, '--strict'], check=True) for f in files]"

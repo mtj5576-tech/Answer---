@@ -33,22 +33,22 @@ description: >-
      python .agents/skills/answer/scripts/answer_tool.py build-search-links --topic "<主题>" --keywords "关键词1,关键词2"
      ```
 3. **填写标准 JSON**：将蒸馏结果写入临时 JSON 文件（如工作区临时路径或约定归档草稿路径），字段严格遵守 [references/schema-and-workflow.md](./references/schema-and-workflow.md)，完整写法可参照 [examples/sample-rag-eval.json](./examples/sample-rag-eval.json)。
-4. **联网核验视频并写回**：
+4. **并发联网核验视频并写回**：
    ```bash
-   python .agents/skills/answer/scripts/answer_tool.py verify-videos <json_path> --write-back
+   python .agents/skills/answer/scripts/answer_tool.py verify-videos <json_path> --workers 4 --write-back
    ```
-   - 脚本会自动通过 YouTube oEmbed / Bilibili 公开接口 / 网页探测核验链接，并回写 `verified` 与 `verified_title`。
-   - 若某条 `direct_video` 核验失败（404、下架、风控不可验等），**必须移除或降级为 `build-search-links` 生成的 `search_link`**，不得带病保留。
+   - 脚本支持 `--workers <N>` 并发通过 YouTube oEmbed / Bilibili 公开接口 / 网页探测核验链接，并回写 `verified` 与 `verified_title`；失败项会附带 `error_category` 分类便于快速定位原因。
+   - 若某条 `direct_video` 核验失败（404、下架、风控限流不可验等），**必须移除或降级为 `build-search-links` 生成的 `search_link`**，不得带病保留。
 5. **严格契约校验**：
    ```bash
    python .agents/skills/answer/scripts/answer_tool.py validate <json_path> --strict
    ```
    - `--strict` 模式会拦截缺字段、数量不足，以及任何 `verified != true` 的 `direct_video`。未通过前不得渲染输出。
-6. **确定性渲染输出**：
+6. **确定性渲染输出（可选流程图）**：
    ```bash
-   python .agents/skills/answer/scripts/answer_tool.py render <json_path>
+   python .agents/skills/answer/scripts/answer_tool.py render <json_path> --strict --include-diagram
    ```
-   - 将渲染出的 Markdown 蒸馏卡片直接附在回复末尾（或作为完整回复输出）。
+   - 传入 `--include-diagram` 会在“二、做什么”中自动生成确定性 Mermaid 工作流流程图（不加该参数则输出纯文字版）。将渲染出的 Markdown 蒸馏卡片直接附在回复末尾（或作为完整回复输出）。
 7. **归档与复用（按需）**：用户希望沉淀该工作流以便日后查阅时运行：
    ```bash
    python .agents/skills/answer/scripts/answer_tool.py archive <json_path>
@@ -85,10 +85,14 @@ description: >-
    - 每条必须包含 `term`、`plain_meaning`（一句话生活化大白话，禁止用另一个术语解释术语）、`role_in_project`（它在当前任务中具体干嘛）。
 5. **推荐视频学习地址（`video_resources`）**
    - 优先 1~2 条核验通过的 `direct_video` + 清晰 `why_watch`（告诉用户重点看哪一节、学什么思路，而不是泛泛说“讲得很好”）。
+   - 可选填写 `timestamps`（关键章节时间点与标题，如 `{ "time": "03:15", "label": "..." }`），但**严禁凭空臆造章节时间戳**——仅在从原视频简介或公开章节列表核实到真实时间点时才填写，否则省略该字段。
    - 建议补充或兜底 1 条 `search_link`，确保跨网络环境始终有可用入口。
 
 ## 4. 配套资源索引
 
 - 核心 CLI 工具：[scripts/answer_tool.py](./scripts/answer_tool.py)
 - 完整 JSON 契约、CLI 参数与核验规范：[references/schema-and-workflow.md](./references/schema-and-workflow.md)
-- 端到端完整示例（RAG 评测工作流）：[examples/sample-rag-eval.json](./examples/sample-rag-eval.json)
+- 跨领域精选示例：
+  - **RAG 知识库自动化评测与调优**：[sample-rag-eval.json](./examples/sample-rag-eval.json) | [成品卡片](./examples/sample-rag-eval.md)
+  - **后端高并发接口压测与性能瓶颈调优**：[sample-backend-load-test.json](./examples/sample-backend-load-test.json) | [成品卡片](./examples/sample-backend-load-test.md)
+  - **前端首屏加载与 Core Web Vitals (LCP) 优化**：[sample-frontend-lcp-perf.json](./examples/sample-frontend-lcp-perf.json) | [成品卡片](./examples/sample-frontend-lcp-perf.md)

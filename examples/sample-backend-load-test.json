@@ -1,0 +1,161 @@
+{
+  "title": "后端高并发接口压测与性能瓶颈调优工作流",
+  "slug": "backend-load-test-workflow",
+  "what": {
+    "domain": "后端性能工程与高并发架构（Backend Performance Engineering / Load Testing & Profiling）",
+    "project_type": "科学压测与瓶颈归因调优：在接近真实生产拓扑的环境下定位系统拐点并做单变量回归",
+    "top15_edge": "拒绝被“平均响应 30ms、本地跑出 5000 QPS”的假繁荣蒙蔽，用开环恒定到达率（Constant Arrival Rate）压测紧盯 P99 尾延迟与错误率，并用火焰图（pprof/py-spy/async-profiler）+ 数据库慢查询与连接池监控把瓶颈精准钉死到某一行热代码或某把锁",
+    "anti_cheat_redline": "严禁在本机用同一条热缓存 ID 死循环刷出虚高 QPS，严禁在压测机 CPU/端口先打满或数据库未灌足生产量级数据时宣布接口达标，严禁只报平均延迟（Avg）隐藏 P99 雪崩"
+  },
+  "how": {
+    "workflow_stages": [
+      {
+        "stage": "1. 拟真测试环境与生产级数据水位准备",
+        "goal": "让压测时的索引深度、缓存命中率与硬件隔离度逼近真实线上，杜绝“空表跑分”",
+        "artifact": "load_test_env_spec.md（压测机与被测服务独立拓扑图、数据灌库脚本、脱敏热/冷 ID 分布池）",
+        "pass_signal": "压测机与被测应用/数据库分属独立节点，核心表数据量与线上同量级（至少达到百万级或同 B+ 树高度），请求参数按 80/20 帕累托分布抽样且完成 2 分钟预热（Warm-up）",
+        "demo": "压测订单查询接口前，用脚本往独立压测库灌入 300 万条历史订单（而非开发库的 200 条），并生成含 5 万个随机用户 ID 的 CSV 样本池（20% 高频热用户 + 80% 长尾冷用户），避免 Redis 缓存 100% 虚高命中"
+      },
+      {
+        "stage": "2. 定义 SLO 门槛并运行阶梯压测找系统拐点",
+        "goal": "摸清当前基线在哪个 RPS 水位出现 P99 陡升或错误率抬头，而不是盲目一上来就打死服务",
+        "artifact": "k6_baseline_script.js + baseline_summary.json（记录各阶梯 RPS 下的 P50/P95/P99、错误率及压测机自身 CPU/内存）",
+        "pass_signal": "在压测机自身 CPU < 70% 且无本地端口耗尽的前提下，完整画出“吞吐量 RPS vs P99 延迟”拐点曲线，并固化 v0 基线报告",
+        "demo": "用 k6 的 ramping-arrival-rate 执行器按 200 -> 500 -> 800 -> 1200 RPS 每档稳态压 3 分钟：前两档 P99 稳定在 65ms；到 800 RPS 时 P99 突增至 480ms 且 5xx 升至 1.8%，而压测机 CPU 仅 38%，精准锁定 750 RPS 为 v0 拐点"
+      },
+      {
+        "stage": "3. 拐点稳态施压 + 全栈可观测与火焰图采样",
+        "goal": "把“接口变慢了”精确归因到 CPU 计算、锁竞争、GC 停顿、慢 SQL 或连接池排队中的具体一项",
+        "artifact": "cpu_flamegraph.svg + db_pool_metrics.png（同步采集应用火焰图、连接池等待耗时、慢 SQL 与宿主机 CPU/IO 指标）",
+        "pass_signal": "在 75%~85% 拐点负载稳态持续 3 分钟期间完成 30 秒低开销采样，火焰图与监控面板能指认出占比 >= 25% 的头号耗时热路径",
+        "demo": "在 700 RPS 稳态下对 Go/Python 服务分别抓 30 秒 pprof / py-spy 火焰图，同时看 DB 监控：发现应用 CPU 仅 45%，但火焰图 62% 宽度卡在 `db.AcquireConn` 等锁，配合数据库池监控确认 20 个连接全部被一条未走索引的 `ORDER BY created_at` 慢查询占满"
+      },
+      {
+        "stage": "4. 单变量精准调优与同脚本回归验证",
+        "goal": "一次只改一个核心瓶颈点，用完全相同的 k6 脚本与数据池验证 P99 与吞吐的真实净增",
+        "artifact": "perf_experiment_log.md（逐轮对照表：变更项 -> 目标 RPS 下 P50/P95/P99 变化 -> 错误率与资源水位）",
+        "pass_signal": "单次改动后在目标并发下 P99 延迟显著下降（如 >= 30%）或拐点 RPS 提升 >= 40%，且未引入内存泄漏、死锁或新错误类型",
+        "demo": "第一轮只做一处改动——给订单表补 `(user_id, created_at DESC)` 联合索引并把连接池上限从 20 合理调到 40（仍低于 DB 最大连接保护线），重跑同一份 k6 脚本：800 RPS 下 P99 从 480ms 降至 72ms，错误率归零，新拐点推高至 1450 RPS"
+      },
+      {
+        "stage": "5. 浸泡稳态测试（Soak Test）与 CI 性能门禁固化",
+        "goal": "排查短时压测看不出来的内存泄漏、连接句柄泄漏，并防止后续发版把性能改倒退",
+        "artifact": "soak_report.json + k6 Thresholds 门禁配置（如 `http_req_duration: ['p(99)<150']`、`http_req_failed: ['rate<0.005']`）",
+        "pass_signal": "在峰值 60% 流量下连续跑 30~60 分钟，RSS 内存、Goroutine/线程数与 P99 曲线保持水平无持续爬坡；核心接口纳入发布前自动压测门禁",
+        "demo": "在 600 RPS 下持续压测 45 分钟，监控曲线显示 Go Heap 稳定在 420MB 上下锯齿波动且 P99 始终 < 85ms；将 k6 Threshold 写入 CI 回归任务，后续某 PR 误加 N+1 查询导致 P99 飙到 260ms 时自动红灯阻断合并"
+      }
+    ],
+    "modern_shortcuts": [
+      {
+        "name": "k6 代码化压测（JavaScript + Thresholds 门禁）",
+        "traditional": "用 JMeter 拖 XML 界面配置压测计划，Git Diff 根本看不懂改了啥，单机开几百线程 JVM 自己先卡死",
+        "modern": "用 Go 编写的 Grafana k6 跑轻量 JS 脚本，原声支持开环 Arrival Rate 施压、版本控制与代码化 P99 阈值门禁，单机即可轻松打出数千高并发 RPS",
+        "gain": "压测脚本像业务代码一样可评审可复用，环境准备与 CI 集成时间从半天压缩到 20 分钟"
+      },
+      {
+        "name": "生产级低开销采样火焰图（pprof / py-spy / async-profiler）",
+        "traditional": "在代码里到处手插 `time.Now()` 打日志测耗时，既严重污染并发性能，又抓不到框架底层和锁等待开销",
+        "modern": "压测稳态时直接外挂低开销（< 2% CPU）采样剖析器，30 秒生成交互式 SVG 火焰图，最宽的平顶栈直接暴露真正吃掉时间的函数",
+        "gain": "瓶颈定位从“盲猜两天改五处”缩短到“10 分钟看图一刀切中要害”"
+      },
+      {
+        "name": "开环到达率模型（Open Model / Constant Arrival Rate）",
+        "traditional": "只配置固定 200 个并发线程循环发请求（闭环模型），一旦后端变慢线程自动等响应，导致发压速率偷偷掉下来，掩盖队列雪崩（Coordinated Omission）",
+        "modern": "按真实线上每秒请求数（RPS）恒定注入流量，即便后端变慢也不手软，真实暴露排队放大效应下的 P99 尾延迟",
+        "gain": "彻底消除“压测看起来很稳、线上大促一秒崩盘”的协调遗漏失真"
+      }
+    ]
+  },
+  "why": {
+    "tool_choices": [
+      {
+        "tool": "Grafana k6",
+        "reason": "单二进制零重型依赖，支持开环到达率模型（ramping-arrival-rate）、丰富的 P95/P99 汇总与内建 Threshold 退出码，天然契合自动化回归",
+        "risk_if_skipped": "使用老旧闭环压测或简陋 `ab`/`wrk` 单 URL 脚本，难以模拟多步骤鉴权/混合参数分布，且极易漏掉排队雪崩真相"
+      },
+      {
+        "tool": "语言原生采样剖析器与火焰图（Go pprof / Python py-spy / JVM async-profiler）",
+        "reason": "能以极低侵入性把 CPU 热点、锁争用与内存分配直接可视化为调用栈宽度，提供铁证而非直觉猜测",
+        "risk_if_skipped": "靠“我觉得是 JSON 序列化慢”拍脑袋重构代码，折腾一周结果真凶其实是数据库连接池只有 10 个连接"
+      },
+      {
+        "tool": "四黄金信号监控栈（Prometheus + Grafana / 数据库慢查询日志）",
+        "reason": "必须同时观测被测服务、数据库、Redis 与压测机自身四方指标，才能证明瓶颈不在压测机且看清资源先打满哪一块",
+        "risk_if_skipped": "压测机自己跑满 CPU 或临时端口耗尽时误以为是后端性能上限，或者漏看 DB CPU 100% 导致盲目加应用机器越加越慢"
+      }
+    ],
+    "delegate_to_agent": [
+      "根据 OpenAPI 文档或抓包样例生成带参数化 CSV 数据池、Warm-up 阶段与 P99 Thresholds 的 k6 压测脚本",
+      "编写批量造数脚本，向测试库快速灌入符合 80/20 热冷分布的百万级脱敏压测数据",
+      "解析 k6 输出的 JSON 摘要、慢 SQL 日志和 EXPLAIN 执行计划，自动生成各轮单变量实验对照表",
+      "输出一键采集 pprof / py-spy / async-profiler 火焰图及宿主机资源快照的自动化采样命令"
+    ],
+    "must_learn_20pct": [
+      "能看懂“平均延迟 vs P95/P99 尾延迟”以及“闭环并发（VU）vs 开环到达率（RPS）”的本质区别，不被虚假高 QPS 糊弄",
+      "掌握火焰图的“宽度即耗时、寻找宽平顶”读图法则，结合 CPU / 连接池 / DB 指标判断当前是 CPU 瓶颈、IO 瓶颈还是锁排队瓶颈",
+      "守住独立压测机、同量级数据、热冷分布与单变量对照四条实验纪律，根据业务峰值确定真实 SLO 验收门槛"
+    ],
+    "expert_checks": [
+      "压测报告里请同时给出压测机自身的 CPU、内存与网络水位，并说明你用的是固定 VU 闭环模型还是 Constant Arrival Rate 开环模型——如果后端变慢了，发压速率有没有跟着掉？",
+      "请不要只报平均响应时间：列出目标 RPS 阶梯下的 P50 / P95 / P99 延迟、错误率，以及测试库核心表的真实行数和缓存命中率，确认不是空表或单条热 Key 刷出来的假 QPS。",
+      "你提出的代码或配置优化方案，有没有附上拐点稳态下的火焰图或数据库 EXPLAIN / 连接池等待监控作为根因铁证？改动前后是否只变了一个变量并用同一份 k6 脚本回归？"
+    ],
+    "reusable_prompt": "请按科学性能工程流程为我的后端接口设计并执行压测调优：先协助我核对独立压测拓扑、百万级拟真数据与 80/20 参数分布，再用 k6 编写包含预热阶段、ramping-arrival-rate 开环阶梯施压和 P99/错误率 Thresholds 的基准脚本找到 v0 拐点；随后在稳态拐点下结合火焰图（pprof/py-spy/async-profiler）与数据库/连接池监控定位头号瓶颈，严格采用“一次只改一个变量 + 同脚本回归对照表”迭代，并在收尾补齐长时 Soak 稳态验证，严禁只报平均延迟或用热缓存单 Key 充数。"
+  },
+  "glossary": [
+    {
+      "term": "P99 尾延迟（99th Percentile Latency）",
+      "plain_meaning": "如果 100 位顾客来买奶茶，P99 就是排在第 99 位、最慢那批倒霉顾客等了多久；哪怕平均只要 1 分钟，只要有 1% 的人卡 15 分钟，高峰期投诉就会炸锅。",
+      "role_in_project": "衡量高并发下长尾卡顿和队列雪崩的头号硬指标，比平均响应时间更能暴露真实线上体验。"
+    },
+    {
+      "term": "RPS / QPS（每秒请求数 / 查询数）",
+      "plain_meaning": "相当于餐厅收银台每秒钟能结账放行多少位客人，代表系统的吞吐能力。",
+      "role_in_project": "必须和 P99 延迟及错误率绑定着看——脱离延迟门槛谈高 QPS 毫无意义。"
+    },
+    {
+      "term": "开环到达率（Arrival Rate）vs 闭环并发（VU）",
+      "plain_meaning": "闭环是雇 50 个托儿排队，前面没结完后面就不进店；开环是不管店里堵没堵死，每秒固定涌进来 500 个真实顾客——真实大促永远是开环的。",
+      "role_in_project": "决定 k6 压测会不会掩盖排队雪崩（Coordinated Omission）的核心建模选择。"
+    },
+    {
+      "term": "火焰图（Flame Graph）",
+      "plain_meaning": "一张给代码做“CT 扫描”的横向柱状图：越往上代表调用越深，某个函数格子拉得越宽，就说明程序把越多的时间浪费在了它身上。",
+      "role_in_project": "在拐点稳态施压时一眼锁定真正热路径与锁争用的可视化诊断利器。"
+    },
+    {
+      "term": "连接池排队（Connection Pool Contention）",
+      "plain_meaning": "餐厅里明明空着 100 张桌子（应用 CPU 很闲），但厨房只有 10 口锅还都被慢菜占着，新来的订单只能全堵在取餐口干等。",
+      "role_in_project": "解释“应用服务器 CPU 才 30% 但接口 P99 飙到几秒”这一经典假象的常见头号元凶。"
+    }
+  ],
+  "video_resources": [
+    {
+      "title": "How to Use k6 for Load Testing (Complete Tutorial)",
+      "platform": "YouTube",
+      "kind": "direct_video",
+      "url": "https://www.youtube.com/watch?v=Is7jgpTPs4w",
+      "why_watch": "端到端拆解 Grafana k6 的虚拟用户（VU）、执行器（Executors）、Checks 断言与 Thresholds 阈值门禁，重点看如何把 P95/P99 指标写成自动化通过标准并接入真实 API 压测。",
+      "verified": true,
+      "verified_title": "How to Use k6 for Load Testing (Complete Tutorial)"
+    },
+    {
+      "title": "How to Read a Flame Graph (Find Slow Code in 5 Min)",
+      "platform": "YouTube",
+      "kind": "direct_video",
+      "url": "https://www.youtube.com/watch?v=FZU4agU1rdI",
+      "why_watch": "5 分钟高密度讲透火焰图的 X/Y 轴含义与“找宽平顶（Plateau）”定位慢代码的核心技巧，帮你快速学会在压测稳态下用采样剖析证据定位真实瓶颈。",
+      "verified": true,
+      "verified_title": "How to Read a Flame Graph (Find Slow Code in 5 Min)"
+    },
+    {
+      "title": "B站精准检索：k6 高并发压测 P99 与火焰图调优实战",
+      "platform": "Bilibili",
+      "kind": "search_link",
+      "url": "https://search.bilibili.com/all?keyword=k6%20%E5%8E%8B%E6%B5%8B%20P99%20%E7%81%AB%E7%84%B0%E5%9B%BE",
+      "why_watch": "中文区检索兜底入口，优先筛选包含真实压测监控大盘对比、pprof/py-spy 火焰图排查全过程与数据库慢查询定位的实战视频。",
+      "verified": true,
+      "verified_title": "B站精准检索：k6 高并发压测 P99 与火焰图调优实战"
+    }
+  ]
+}

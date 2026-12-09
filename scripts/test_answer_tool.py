@@ -8,8 +8,12 @@ import copy
 import gzip
 import io
 import json
+import socket
+import subprocess
 import sys
 import tempfile
+import threading
+import time
 import unittest
 import urllib.error
 import urllib.parse
@@ -17,6 +21,7 @@ from pathlib import Path
 from unittest import mock
 
 SCRIPT_DIR = Path(__file__).resolve().parent
+SCRIPT_PATH = SCRIPT_DIR / "answer_tool.py"
 if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
@@ -752,6 +757,433 @@ class TestArchiveAndList(unittest.TestCase):
             code, _, err = _run_cli(["archive", str(bad), "--dir", str(Path(tmp) / "arch")])
             self.assertEqual(code, 1)
             self.assertIn("拒绝归档", err)
+
+
+class TestConcurrentVerifyAndErrorCategories(unittest.TestCase):
+    def test_video_verifiers_registry_contains_core_platforms(self) -> None:
+        for key in ("search_link", "youtube", "bilibili", "generic_http"):
+            self.assertIn(key, answer_tool.VIDEO_VERIFIERS)
+
+    @mock.patch("answer_tool.urllib.request.urlopen")
+    def test_concurrent_verify_preserves_order_deduplicates_and_uses_multiple_workers(
+        self, mock_urlopen: mock.MagicMock
+    ) -> None:
+        call_counts: dict[str, int] = {}
+        seen_threads: set[int] = set()
+        lock = threading.Lock()
+        # Synchronize 3 distinct URLs on a barrier so multi-worker execution is proven
+        barrier = threading.Barrier(3, timeout=3.0)
+
+        def _fake_urlopen(req, timeout=8.0):
+            url = req.full_url
+            with lock:
+                call_counts[url] = call_counts.get(url, 0) + 1
+                seen_threads.add(threading.get_ident())
+            barrier.wait()
+            if "slow.example.org" in url:
+                time.sleep(0.04)
+                body = b"<html><head><title>Slow Page</title></head></html>"
+            elif "mid.example.org" in url:
+                time.sleep(0.015)
+                body = b"<html><head><title>Mid Page</title></head></html>"
+            else:
+                body = b"<html><head><title>Fast Page</title></head></html>"
+            return _FakeHTTPResponse(body, status=200)
+
+        mock_urlopen.side_effect = _fake_urlopen
+
+        payload = _sample_valid_payload()
+        payload["video_resources"] = [
+            {
+                "title": "慢速站点-首次",
+                "platform": "Official",
+                "kind": "direct_video",
+                "url": "https://slow.example.org/a",
+                "why_watch": "测试慢速节点保序。",
+                "verified": False,
+                "verified_title": "",
+            },
+            {
+                "title": "中速站点",
+                "platform": "Official",
+                "kind": "direct_video",
+                "url": "https://mid.example.org/b",
+                "why_watch": "测试中速节点。",
+                "verified": False,
+                "verified_title": "",
+            },
+            {
+                "title": "慢速站点-重复URL",
+                "platform": "Official",
+                "kind": "direct_video",
+                "url": "https://slow.example.org/a",
+                "why_watch": "应复用首次核验结果，不重复请求。",
+                "verified": False,
+                "verified_title": "",
+            },
+            {
+                "title": "快速站点",
+                "platform": "Official",
+                "kind": "direct_video",
+                "url": "https://fast.example.org/c",
+                "why_watch": "测试快速节点保序。",
+                "verified": False,
+                "verified_title": "",
+            },
+        ]
+
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp) / "batch.json"
+            p.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+
+            code, out, err = _run_cli(
+                [
+                    "verify-videos",
+                    str(p),
+                    "--workers",
+                    "4",
+                    "--write-back",
+                    "--json",
+                ]
+            )
+            self.assertEqual(code, 0, msg=err)
+            rep = json.loads(out)
+            self.assertEqual(rep["total"], 4)
+            self.assertTrue(rep["all_verified"])
+            self.assertTrue(rep["wrote_back"])
+
+            # Strictly preserve input order and independent per-item metadata
+            self.assertEqual(
+                [r["url"] for r in rep["results"]],
+                [
+                    "https://slow.example.org/a",
+                    "https://mid.example.org/b",
+                    "https://slow.example.org/a",
+                    "https://fast.example.org/c",
+                ],
+            )
+            self.assertEqual([r["index"] for r in rep["results"]], [0, 1, 2, 3])
+            self.assertEqual(
+                [r["title"] for r in rep["results"]],
+                ["慢速站点-首次", "中速站点", "慢速站点-重复URL", "快速站点"],
+            )
+            self.assertEqual(
+                [r["verified_title"] for r in rep["results"]],
+                ["Slow Page", "Mid Page", "Slow Page", "Fast Page"],
+            )
+            self.assertTrue(all(r["error_category"] == "none" for r in rep["results"]))
+
+            # Deduplication: 4 entries with 3 unique URLs -> exactly 3 network calls
+            self.assertEqual(sum(call_counts.values()), 3)
+            self.assertEqual(call_counts["https://slow.example.org/a"], 1)
+            # Multi-worker concurrency proven
+            self.assertGreaterEqual(len(seen_threads), 2)
+
+            # Write-back preserves order and updates both duplicate entries
+            written = json.loads(p.read_text(encoding="utf-8"))
+            self.assertEqual(
+                [v["verified_title"] for v in written["video_resources"]],
+                ["Slow Page", "Mid Page", "Slow Page", "Fast Page"],
+            )
+            self.assertTrue(all(v["verified"] is True for v in written["video_resources"]))
+
+    @mock.patch("answer_tool.urllib.request.urlopen")
+    def test_workers_one_runs_serially_and_invalid_workers_rejected(
+        self, mock_urlopen: mock.MagicMock
+    ) -> None:
+        seen_threads: set[int] = set()
+
+        def _fake_urlopen(req, timeout=8.0):
+            seen_threads.add(threading.get_ident())
+            return _FakeHTTPResponse(b"<html><head><title>Serial OK</title></head></html>")
+
+        mock_urlopen.side_effect = _fake_urlopen
+        code, out, err = _run_cli(
+            [
+                "verify-videos",
+                "--url",
+                "https://example.org/1",
+                "--url",
+                "https://example.org/2",
+                "--workers",
+                "1",
+                "--json",
+            ]
+        )
+        self.assertEqual(code, 0, msg=err)
+        self.assertEqual(len(seen_threads), 1)
+        self.assertIn(threading.get_ident(), seen_threads)
+        rep = json.loads(out)
+        self.assertEqual(rep["verified_count"], 2)
+
+        # Invalid --workers < 1
+        bad_code, _, bad_err = _run_cli(
+            ["verify-videos", "--url", "https://example.org/1", "--workers", "0"]
+        )
+        self.assertEqual(bad_code, 2)
+        self.assertIn("--workers", bad_err)
+
+    @mock.patch("answer_tool.urllib.request.urlopen")
+    def test_error_category_classification_coverage(self, mock_urlopen: mock.MagicMock) -> None:
+        # 1. invalid_url
+        res_invalid = answer_tool.verify_single_video("not-a-valid-url")
+        self.assertFalse(res_invalid["verified"])
+        self.assertEqual(res_invalid["error_category"], "invalid_url")
+
+        # 2. http_404 (YouTube oEmbed)
+        mock_urlopen.side_effect = urllib.error.HTTPError(
+            url="https://www.youtube.com/oembed", code=404, msg="Not Found", hdrs=None, fp=None
+        )
+        res_404 = answer_tool.verify_single_video("https://youtu.be/missing12345")
+        self.assertEqual(res_404["error_category"], "http_404")
+        self.assertEqual(res_404["http_status"], 404)
+
+        # 3. http_412_rate_limited (Bilibili API 412 + page 412)
+        err_412 = urllib.error.HTTPError(
+            url="https://www.bilibili.com/video/BV1ab411c7mD/",
+            code=412,
+            msg="Precondition Failed",
+            hdrs=None,
+            fp=None,
+        )
+        mock_urlopen.side_effect = [err_412, err_412]
+        res_412 = answer_tool.verify_single_video(
+            "https://www.bilibili.com/video/BV1ab411c7mD/"
+        )
+        self.assertEqual(res_412["error_category"], "http_412_rate_limited")
+        self.assertEqual(res_412["http_status"], 412)
+
+        # 4. http_5xx (Generic HTTP 503)
+        mock_urlopen.side_effect = urllib.error.HTTPError(
+            url="https://docs.example.org/down",
+            code=503,
+            msg="Service Unavailable",
+            hdrs=None,
+            fp=None,
+        )
+        res_5xx = answer_tool.verify_single_video("https://docs.example.org/down")
+        self.assertEqual(res_5xx["error_category"], "http_5xx")
+        self.assertEqual(res_5xx["http_status"], 503)
+
+        # 5. timeout (socket.timeout and URLError wrapping TimeoutError)
+        mock_urlopen.side_effect = socket.timeout("read timed out")
+        res_to1 = answer_tool.verify_single_video("https://docs.example.org/slow")
+        self.assertEqual(res_to1["error_category"], "timeout")
+
+        mock_urlopen.side_effect = urllib.error.URLError(TimeoutError("connect timed out"))
+        res_to2 = answer_tool.verify_single_video("https://youtu.be/timeout1234")
+        self.assertEqual(res_to2["error_category"], "timeout")
+
+        # 6. network_error (non-timeout URLError)
+        mock_urlopen.side_effect = urllib.error.URLError("Connection refused")
+        res_net = answer_tool.verify_single_video("https://docs.example.org/refused")
+        self.assertEqual(res_net["error_category"], "network_error")
+
+        # 7. platform_unavailable (Bilibili API non-zero code)
+        mock_urlopen.side_effect = None
+        mock_urlopen.return_value = _FakeHTTPResponse(
+            json.dumps({"code": -404, "message": "啥都木有"}).encode("utf-8"), status=200
+        )
+        res_plat = answer_tool.verify_single_video(
+            "https://www.bilibili.com/video/BV1gone000000/"
+        )
+        self.assertEqual(res_plat["error_category"], "platform_unavailable")
+
+        # 8. none (verified ok)
+        res_ok = answer_tool.verify_single_video(
+            "https://search.bilibili.com/all?keyword=Python"
+        )
+        self.assertTrue(res_ok["verified"])
+        self.assertEqual(res_ok["error_category"], "none")
+
+
+class TestTimestampsAndMermaidDiagram(unittest.TestCase):
+    def test_timestamps_validation_valid_and_invalid(self) -> None:
+        # Omitted timestamps -> valid
+        p_omit = _sample_valid_payload()
+        errors, _ = answer_tool.validate_data(p_omit, strict=True)
+        self.assertEqual(errors, [])
+
+        # Empty timestamps list -> valid
+        p_empty = _sample_valid_payload()
+        p_empty["video_resources"][0]["timestamps"] = []
+        errors, _ = answer_tool.validate_data(p_empty, strict=True)
+        self.assertEqual(errors, [])
+
+        # Valid MM:SS and H:MM:SS timestamps -> valid
+        p_ok = _sample_valid_payload()
+        p_ok["video_resources"][0]["timestamps"] = [
+            {"time": "03:45", "topic": "混合检索核心架构"},
+            {"time": "1:05:20", "topic": "生产级 Reranker 延迟优化"},
+        ]
+        errors, _ = answer_tool.validate_data(p_ok, strict=True)
+        self.assertEqual(errors, [])
+
+        # Invalid: timestamps is not a list
+        p_not_list = _sample_valid_payload()
+        p_not_list["video_resources"][0]["timestamps"] = "03:45"
+        errors, _ = answer_tool.validate_data(p_not_list)
+        self.assertTrue(any("timestamps 必须为数组" in e for e in errors))
+
+        # Invalid: element not dict, bad time format, empty topic
+        p_bad_items = _sample_valid_payload()
+        p_bad_items["video_resources"][0]["timestamps"] = [
+            "not-a-dict",
+            {"time": "3分45秒", "topic": "非法时间格式"},
+            {"time": "123:45", "topic": "超长分钟格式"},
+            {"time": "08:10", "topic": "   "},
+        ]
+        errors, _ = answer_tool.validate_data(p_bad_items)
+        self.assertTrue(any("timestamps[0] 必须为对象" in e for e in errors))
+        self.assertTrue(any("timestamps[1].time" in e for e in errors))
+        self.assertTrue(any("timestamps[2].time" in e for e in errors))
+        self.assertTrue(any("timestamps[3].topic" in e for e in errors))
+
+    def test_timestamps_render_markdown_subitems(self) -> None:
+        payload = _sample_valid_payload()
+        payload["video_resources"][0]["timestamps"] = [
+            {"time": "03:45", "topic": "重点内容 A"},
+            {"time": "1:12:08", "topic": "重点内容 B"},
+        ]
+        md = answer_tool.render_markdown(payload)
+        self.assertIn("   - **关键时间戳**：\n", md)
+        self.assertIn("     - `03:45` 重点内容 A\n", md)
+        self.assertIn("     - `1:12:08` 重点内容 B\n", md)
+
+        # Without timestamps -> no timestamp block rendered
+        md_plain = answer_tool.render_markdown(_sample_valid_payload())
+        self.assertNotIn("关键时间戳", md_plain)
+
+    def test_render_include_diagram_lr_td_and_sanitization(self) -> None:
+        # Default render does NOT include mermaid diagram
+        payload = _sample_valid_payload()
+        payload["how"]["workflow_stages"][0]["stage"] = '构建 "黄金" [评测集]\n含换行'
+        md_default = answer_tool.render_markdown(payload)
+        self.assertNotIn("```mermaid", md_default)
+
+        # 3 stages (<= 4) -> flowchart LR + sanitized special characters
+        with tempfile.TemporaryDirectory() as tmp:
+            jpath = Path(tmp) / "lr.json"
+            jpath.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+            code, md_lr, err = _run_cli(["render", str(jpath), "--include-diagram", "--strict"])
+            self.assertEqual(code, 0, msg=err)
+
+        how_idx = md_lr.index("## 二、做什么（小白进阶版可复用工作流）")
+        mermaid_idx = md_lr.index("```mermaid")
+        stage1_idx = md_lr.index("### 阶段 1：")
+        self.assertLess(how_idx, mermaid_idx)
+        self.assertLess(mermaid_idx, stage1_idx)
+        self.assertIn("```mermaid\nflowchart LR\n", md_lr)
+        self.assertIn(
+            'S1["阶段 1：构建 \'黄金\' (评测集) 含换行"] --> S2["阶段 2：混合检索与重排基线"]',
+            md_lr,
+        )
+        self.assertIn('S2 --> S3["阶段 3：生成护栏与回归验收"]', md_lr)
+
+        # Extract mermaid block and verify no unescaped quotes/brackets/newlines inside labels
+        block = md_lr.split("```mermaid\n", 1)[1].split("\n```", 1)[0]
+        self.assertNotIn("\n含换行", block)
+
+        # 5 stages (>= 5) -> flowchart TD
+        p5 = _sample_valid_payload()
+        base_stage = copy.deepcopy(p5["how"]["workflow_stages"][0])
+        p5["how"]["workflow_stages"] = [
+            {**copy.deepcopy(base_stage), "stage": f"阶段{i}：步骤{i}"} for i in range(1, 6)
+        ]
+        md_td = answer_tool.render_markdown(p5, include_diagram=True)
+        self.assertIn("```mermaid\nflowchart TD\n", md_td)
+        self.assertIn('S1["阶段 1：步骤1"] --> S2["阶段 2：步骤2"]', md_td)
+        self.assertIn('S4 --> S5["阶段 5：步骤5"]', md_td)
+
+
+class TestCLISubprocessEndToEnd(unittest.TestCase):
+    def _run_subprocess(self, *cli_args: str) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            [sys.executable, str(SCRIPT_PATH), *cli_args],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            check=False,
+        )
+
+    def test_full_cli_pipeline_in_subprocess(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            draft_json = tmp_path / "workflow.json"
+            rendered_md = tmp_path / "workflow.md"
+            archive_dir = tmp_path / "archive_store"
+
+            # 1. template -> write skeleton JSON
+            r_tpl = self._run_subprocess("template", "--output", str(draft_json))
+            self.assertEqual(r_tpl.returncode, 0, msg=r_tpl.stderr)
+            self.assertTrue(draft_json.exists())
+
+            # 2. build-search-links -> generate strict-valid search links
+            r_links = self._run_subprocess(
+                "build-search-links",
+                "--topic",
+                "Python 并发工程",
+                "--keywords",
+                "ThreadPoolExecutor,AST",
+                "--json",
+            )
+            self.assertEqual(r_links.returncode, 0, msg=r_links.stderr)
+            links = json.loads(r_links.stdout)
+            self.assertEqual(len(links), 3)
+            links[0]["timestamps"] = [{"time": "04:20", "topic": "线程池保序模式"}]
+
+            # Populate draft JSON with generated search links
+            data = json.loads(draft_json.read_text(encoding="utf-8"))
+            data["slug"] = "python-concurrency-e2e"
+            data["title"] = "Python 并发工程端到端测试"
+            data["video_resources"] = links
+            draft_json.write_text(
+                json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8"
+            )
+
+            # 3. validate --strict
+            r_val = self._run_subprocess("validate", str(draft_json), "--strict", "--json")
+            self.assertEqual(r_val.returncode, 0, msg=r_val.stderr)
+            val_report = json.loads(r_val.stdout)
+            self.assertTrue(val_report["valid"])
+            self.assertEqual(val_report["errors"], [])
+
+            # 4. render --include-diagram --strict
+            r_ren = self._run_subprocess(
+                "render",
+                str(draft_json),
+                "--output",
+                str(rendered_md),
+                "--strict",
+                "--include-diagram",
+            )
+            self.assertEqual(r_ren.returncode, 0, msg=r_ren.stderr)
+            md_text = rendered_md.read_text(encoding="utf-8")
+            self.assertIn("```mermaid\nflowchart LR\n", md_text)
+            self.assertIn("   - **关键时间戳**：", md_text)
+            self.assertIn("     - `04:20` 线程池保序模式", md_text)
+
+            # 5. archive --strict
+            r_arch = self._run_subprocess(
+                "archive",
+                str(draft_json),
+                "--dir",
+                str(archive_dir),
+                "--strict",
+                "--json",
+            )
+            self.assertEqual(r_arch.returncode, 0, msg=r_arch.stderr)
+            arch_report = json.loads(r_arch.stdout)
+            self.assertEqual(arch_report["entry"]["slug"], "python-concurrency-e2e")
+            self.assertTrue(Path(arch_report["entry"]["markdown_path"]).exists())
+
+            # 6. list
+            r_list = self._run_subprocess("list", "--dir", str(archive_dir), "--json")
+            self.assertEqual(r_list.returncode, 0, msg=r_list.stderr)
+            entries = json.loads(r_list.stdout)
+            self.assertEqual(len(entries), 1)
+            self.assertEqual(entries[0]["slug"], "python-concurrency-e2e")
+            self.assertEqual(entries[0]["title"], "Python 并发工程端到端测试")
 
 
 if __name__ == "__main__":

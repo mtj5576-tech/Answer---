@@ -81,6 +81,26 @@
 | `why_watch` | `string` | 明确指出“看什么重点、能解决什么卡点” |
 | `verified` | `boolean` | 联网核验状态；手工初填时可置 `false`，交由 `verify-videos --write-back` 写回 |
 | `verified_title` | `string` | 核验后从平台抓回的真实标题；未核验或 `search_link` 时可为空字符串 `""` |
+| `timestamps` | `array[object]` | **可选（v0.2 新增）**。视频关键章节时间戳列表，每项包含 `time`（`MM:SS` 或 `HH:MM:SS`）与 `label`（章节主题说明）。**红线：仅当已从原视频简介或公开章节列表核实到真实时间点时才填写，严禁凭空臆造，未核实时请省略该字段。** |
+
+#### `video_resources[].timestamps` 写法示例（仅在核实原视频章节后使用）
+
+```json
+{
+  "title": "某已核实真实章节的教学视频标题",
+  "platform": "YouTube",
+  "kind": "direct_video",
+  "url": "https://www.youtube.com/watch?v=<已核实真实ID>",
+  "why_watch": "重点看第 2、3 节如何把慢查询与连接池排队从火焰图中区分出来。",
+  "verified": true,
+  "verified_title": "某已核实真实章节的教学视频标题",
+  "timestamps": [
+    { "time": "02:15", "label": "基线压测脚本与 P99 阈值配置" },
+    { "time": "08:40", "label": "火焰图定位连接池等待热点" },
+    { "time": "14:20", "label": "单变量加索引后的回归对比" }
+  ]
+}
+```
 
 ---
 
@@ -92,11 +112,31 @@
 | --- | --- | --- |
 | `template` | `python .agents/skills/answer/scripts/answer_tool.py template` | 输出标准 JSON 骨架，快速起步防漏字段 |
 | `build-search-links` | `python .agents/skills/answer/scripts/answer_tool.py build-search-links --topic "RAG评测" --keywords "RAGAS,召回率"` | 生成规范编码的 B站 / YouTube 精准搜索直达链接（`kind: "search_link"`） |
-| `verify-videos` | `python .agents/skills/answer/scripts/answer_tool.py verify-videos draft.json --write-back` | 联网校验 YouTube (oEmbed) / Bilibili (公开接口) / 网页可达性，写回 `verified` 与 `verified_title` |
-| `validate` | `python .agents/skills/answer/scripts/answer_tool.py validate draft.json --strict` | 校验字段完整性与类型约束；`--strict` 模式下强制拦截 `verified: false` 的 `direct_video` |
-| `render` | `python .agents/skills/answer/scripts/answer_tool.py render draft.json` | 确定性渲染最终 Markdown 蒸馏卡片 |
-| `archive` | `python .agents/skills/answer/scripts/answer_tool.py archive draft.json` | 将通过校验的工作流 JSON 归档沉淀，便于后续复用 |
+| `verify-videos` | `python .agents/skills/answer/scripts/answer_tool.py verify-videos draft.json --workers 4 --write-back` | 并发联网校验 YouTube (oEmbed) / Bilibili (公开接口) / 网页可达性，输出 `error_category` 失败分类并写回 `verified` 与 `verified_title` |
+| `validate` | `python .agents/skills/answer/scripts/answer_tool.py validate draft.json --strict` | 校验字段完整性、类型与数量边界；`--strict` 模式下强制拦截 `verified: false` 的 `direct_video` |
+| `render` | `python .agents/skills/answer/scripts/answer_tool.py render draft.json --strict --include-diagram` | 确定性渲染最终 Markdown 蒸馏卡片；可选 `--include-diagram` 在“二、做什么”中自动生成 Mermaid 工作流流程图 |
+| `archive` | `python .agents/skills/answer/scripts/answer_tool.py archive draft.json --strict` | 将通过校验的工作流 JSON 归档沉淀，便于后续复用 |
 | `list` | `python .agents/skills/answer/scripts/answer_tool.py list` | 列出已归档的历史工作流列表 |
+
+### 2.1 v0.2 新增参数与失败分类说明
+
+#### 1) `verify-videos --workers <N>` 与 `error_category` 失败分类
+
+- **`--workers <N>`**：指定并发核验的工作线程数（适用于一次校验多条 `video_resources` 加速完成）；若在受限网络下排查单条报错或避免并发限流，可设为 `--workers 1` 串行执行。
+- **`error_category` 失败分类**：当某条 `direct_video` 核验失败时，CLI 报告会附带结构化 `error_category` 字段，帮助 Agent 与开发者快速决定重试还是降级为 `search_link`：
+
+| 常见 `error_category` | 含义 | 推荐处置动作 |
+| --- | --- | --- |
+| `not_found` / `http_404` | 视频不存在、已下架、设为私密或 ID 错误 | 立即删除该直链，重新搜索真实视频或降级为 `search_link` |
+| `rate_limited` / `http_412` | 平台风控拦截或请求限流（常见于 B站无登录态 HTTP 412） | 不强行死磕直链，直接使用 `build-search-links` 降级为 `search_link` |
+| `timeout` | 目标接口响应超时 | 检查代理或网络延迟，降低 `--workers` 重试一次；仍超时则降级为 `search_link` |
+| `network_error` | DNS 解析失败、连接被重置或 TLS/代理故障 | 检查本地代理与外网连通性；若处于离线或受限环境则统一使用 `search_link` |
+| `invalid_url` / `parse_error` | 链接格式非法、未解开中转重定向或返回体无法解析 | 确认 URL 已解析为最终标准地址（如 `https://www.youtube.com/watch?v=...`）后重验 |
+
+#### 2) `render --include-diagram` 可选 Mermaid 工作流流程图
+
+- 传入 `--include-diagram` 后，`render` 会依据 `how.workflow_stages` 确定性生成标准 Mermaid 流程图代码块（含各阶段顺序流转关系），嵌入“二、做什么”章节顶部。
+- 所有节点文本由脚本自动转义与规范排版，避免大模型手写 Mermaid 导致语法报错，可在 GitHub、Obsidian 与 VS Code Markdown 预览中直接渲染。
 
 ---
 
@@ -108,19 +148,19 @@
 搜索真实视频 / 生成兜底搜索链
         │
         ▼
-填写完整 JSON（对齐契约）
+填写完整 JSON（对齐契约，仅在核实原视频章节时填 timestamps）
         │
         ▼
-verify-videos <json> --write-back   ──► 若某条 direct_video 校验失败
-        │                                 └─► 替换为其他真实直链，或降级为 search_link
+verify-videos <json> --workers 4 --write-back  ──► 按 error_category 排查失败项
+        │                                            └─► 替换真实直链，或降级为 search_link
         ▼
-validate <json> --strict            ──► 必须 0 错误通过
+validate <json> --strict                       ──► 必须 0 错误通过
         │
         ▼
-render <json>                       ──► 输出最终 Markdown 蒸馏卡片
+render <json> --strict [--include-diagram]     ──► 输出最终 Markdown 蒸馏卡片（可选流程图）
         │
         ▼
-archive <json>（按需沉淀）
+archive <json> --strict（按需沉淀）
 ```
 
 ### 3.2 视频检索与核验 SOP
